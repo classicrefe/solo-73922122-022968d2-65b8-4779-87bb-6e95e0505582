@@ -74,7 +74,31 @@ curl -sS -o /dev/null -w "confirm HTTP %{http_code}（预期 409）\n" \
   -X POST "$BASE_URL/removal-reviews/$REVIEW2_ID/confirm"
 
 echo
-echo "== 7. 待确认期间更正测距：旧版移除请求退回，可查询新结论 =="
+echo "== 7. 重叠区间回归：r1[1,5] 与 y1[4,6] 重叠，移除远壶 r2 不得误报改分 =="
+OVERLAP_JSON=$(curl -sS -X POST "$BASE_URL/ends" \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "original_red": 1,
+        "original_yellow": 0,
+        "stones": [
+          {"stone_no": "r1", "color": "red",    "lower_mm": 1, "upper_mm": 5},
+          {"stone_no": "r2", "color": "red",    "lower_mm": 7, "upper_mm": 9},
+          {"stone_no": "y1", "color": "yellow", "lower_mm": 4, "upper_mm": 6}
+        ]
+      }')
+echo "$OVERLAP_JSON" | pp
+OVERLAP_ID=$(echo "$OVERLAP_JSON" | json_num id)
+OVERLAP_REVIEW=$(curl -sS -X POST "$BASE_URL/ends/$OVERLAP_ID/removal-reviews" \
+  -H 'Content-Type: application/json' \
+  -d '{"disputed_stone_no": "r2"}')
+echo "$OVERLAP_REVIEW" | pp
+echo "-- 只可能 1:0，确认预期 200 --"
+OVERLAP_REVIEW_ID=$(echo "$OVERLAP_REVIEW" | json_num id)
+curl -sS -o /dev/null -w "confirm HTTP %{http_code}（预期 200）\n" \
+  -X POST "$BASE_URL/removal-reviews/$OVERLAP_REVIEW_ID/confirm"
+
+echo
+echo "== 8. 待确认期间更正测距：旧版移除请求退回，可查询新结论 =="
 # 先建一个挂起请求
 PENDING=$(curl -sS -X POST "$BASE_URL/ends/$END_ID/removal-reviews" \
   -H 'Content-Type: application/json' \

@@ -79,13 +79,35 @@ def main() -> int:
     call("POST", f"/removal-reviews/{review2['id']}/confirm")
     print("   （确认预期 409）")
 
+    # 重叠区间专项：r1[1,5] 与 y1[4,6] 在 4/5 处重叠，原分仍为 1:0。
+    # 移除远壶 r2 时，所有能重现 1:0 的完整测距里 r1 恒严格近于 y1，
+    # 故移除后只可能 1:0，必须允许确认（旧引擎曾误报 0:0/0:1 改分）。
+    overlap_end = call("POST", "/ends", {
+        "original_red": 1,
+        "original_yellow": 0,
+        "stones": [
+            {"stone_no": "r1", "color": "red", "lower_mm": 1, "upper_mm": 5},
+            {"stone_no": "r2", "color": "red", "lower_mm": 7, "upper_mm": 9},
+            {"stone_no": "y1", "color": "yellow", "lower_mm": 4, "upper_mm": 6},
+        ],
+    })
+    show("6. 重叠区间局录入（原分 1:0 可重现）", overlap_end)
+    overlap_id = overlap_end["id"]
+    overlap_review = call(
+        "POST", f"/ends/{overlap_id}/removal-reviews",
+        {"disputed_stone_no": "r2"},
+    )
+    show("7. 重叠区间下移除远壶 r2：只可能 1:0，允许确认", overlap_review)
+    show("8. 确认移除 r2",
+         call("POST", f"/removal-reviews/{overlap_review['id']}/confirm"))
+
     pending = call("POST", f"/ends/{end_id}/removal-reviews",
                    {"disputed_stone_no": "r2"})
     call("PATCH", f"/ends/{end_id}/measurements",
          {"stones": [{"stone_no": "r2", "lower_mm": 9, "upper_mm": 13}]})
     call("POST", f"/removal-reviews/{pending['id']}/confirm")
     print("   （旧版请求确认预期 409 退回）")
-    show("6. 查询旧请求：STALE + 新版本 latest_conclusion",
+    show("9. 查询旧请求：STALE + 新版本 latest_conclusion",
          call("GET", f"/removal-reviews/{pending['id']}"))
     return 0
 

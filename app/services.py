@@ -61,12 +61,17 @@ def compute_conclusion(
             "confirmation_allowed": False,
         }
 
-    outcomes = scoring.enumerate_removal_outcomes(stones, disputed_no)
+    # 只在“能重现原分的完整测距”上移除争议壶：其余壶距离照用，
+    # 因此重叠区间下不会再把无法重现原分的赋值误报为改分可能。
+    outcomes = scoring.enumerate_removal_outcomes(
+        stones, disputed_no, original
+    )
     possible = [_score_out(sc) for sc, _ in outcomes]
     change = next(
         (
             {
                 "score": _score_out(sc),
+                # 见证包含争议壶：保留全部壶可复算原分，删去争议壶即得新分
                 "witness_distances_mm": assignment.distances,
             }
             for sc, assignment in outcomes
@@ -74,7 +79,11 @@ def compute_conclusion(
         ),
         None,
     )
-    all_equal = all(sc == original for sc, _ in outcomes) and len(outcomes) > 0
+    # 原分可重现时至少存在一组完整赋值，移除后比分集合必非空；
+    # 空集合只作为防御，按不可确认处理。
+    all_equal = bool(outcomes) and all(
+        sc == original for sc, _ in outcomes
+    )
 
     return {
         "measurement_version": version,
@@ -280,7 +289,16 @@ def review_detail(db: Session, review_id: int) -> dict:
     end = get_end_or_404(db, review.end_id)
     latest = None
     if review.requested_version != end.measurement_version:
+        # 过期请求：历史快照 conclusion 原样保留，另附现版修正结论
         latest = _refresh_latest_conclusion(db, end, review)
+    elif review.status == "PENDING":
+        # 同版待确认请求：修复前入库的结论可能是旧引擎的错误快照，
+        # 查询即用修正后的引擎重算，并把修正结论持久化（仅 PENDING 可改）。
+        corrected = _refresh_latest_conclusion(db, end, review)
+        if corrected is not None:
+            review.conclusion = corrected
+            db.commit()
+            db.refresh(review)
     return {
         "id": review.id,
         "end_id": review.end_id,
@@ -313,11 +331,10 @@ def confirm_review(db: Session, review_id: int) -> dict:
         review.status = "STALE"
         review.decided_at = datetime.now(timezone.utc).isoformat()
         db.commit()
-        latest = _refresh_latest_conclusion(db, end, review)
         raise ServiceError(
             409,
             "测距已更新到新版本，按旧版提交的移除请求退回；"
-            "可在响应的 latest_conclusion 中查询新结论",
+            "可在 GET 接口的 latest_conclusion 中查询新结论",
         )
 
     # 版本一致，重新按当前测距核算，确保结论不是历史脏数据

@@ -13,12 +13,19 @@
 - 某队得 k 分（双方都有壶）：设负方最近壶距离为阈值 t，则胜方恰有 k 枚壶
   可达 < t、其余壶可达 >= t，且负方至少一枚壶可达 == t。可行性只在各壶
   区间端点（及端点 +1）处发生变化，故枚举这些关键整数即可完备覆盖。
+- 移除复核（本模块重点）：只考虑**能重现原比分的完整赋值**（含争议壶），
+  在每一组这样的赋值里仅删除争议壶、其余壶距离原样保留，再取删除后比分
+  的全部取值。完整赋值的结构只有“等距平局结构 T(t)”和“阈值取胜结构
+  W(t, below)”两类，结构参数 t 只取区间端点及端点 +1，角色集合只是壶集合
+  的子集，因此复杂度只与壶数（<=8）有关，**不随区间跨度增长**。
+
 本模块只做纯函数计算，不依赖数据库或 Web 框架，便于单元测试。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Iterable, Optional
 
 RED = "red"
@@ -187,24 +194,324 @@ def find_feasible(
     return None
 
 
-def enumerate_removal_outcomes(
-    stones: list[Stone], disputed_id: str
-) -> list[tuple[tuple[int, int], Assignment]]:
-    """拿掉争议壶后枚举所有可能比分（去重），各附一组重现距离。
+# ---------------------------------------------------------------------------
+# 移除复核：只在“能重现原比分的完整赋值”上移除争议壶
+# ---------------------------------------------------------------------------
 
-    可能比分空间有限：0:0（平局）、红队 1..剩余红壶数、黄队 1..剩余黄壶数。
+
+def _full_structures(
+    stones: list[Stone], original: tuple[int, int]
+) -> Iterable[tuple[str, dict]]:
+    """枚举所有能重现原比分的完整赋值的“结构”。
+
+    每个结构给出争议壶之外每枚壶必须满足的距离角色：
+    - 平局结构 T(t)：所有壶取值 >= t，每队至少一枚恰为 t；
+    - 取胜结构 W(t, below)：below 中胜方壶取值 < t，其余壶取值 >= t，
+      负方至少一枚恰为 t，且 below 恰有 k=原分 枚。
+    同一结构下只要各角色可行，就一定能构造出重现原分的完整赋值；
+    结构参数 t 只取端点关键整数，角色只是壶集合的子集，与区间跨度无关。
     """
-    remaining = [s for s in stones if s.id != disputed_id]
-    red = [s for s in remaining if s.color == RED]
-    yellow = [s for s in remaining if s.color == YELLOW]
+    red = [s for s in stones if s.color == RED]
+    yellow = [s for s in stones if s.color == YELLOW]
 
-    candidates: list[tuple[int, int]] = [(0, 0)]
-    candidates.extend((k, 0) for k in range(1, len(red) + 1))
-    candidates.extend((0, k) for k in range(1, len(yellow) + 1))
+    # 只有一队有壶：唯一结构是全部壶各自落在本区间内，删除后比分唯一
+    if not red or not yellow:
+        yield ("SINGLE", {})
+        return
+
+    if original == (0, 0):
+        for t in _threshold_candidates(stones):
+            if all(s.upper >= t for s in stones) and any(
+                s.lower <= t <= s.upper for s in red
+            ) and any(s.lower <= t <= s.upper for s in yellow):
+                yield ("TIE", {"t": t})
+        return
+
+    scoring_is_red = original[0] > 0
+    need = original[0] if scoring_is_red else original[1]
+    winners = red if scoring_is_red else yellow
+    losers = yellow if scoring_is_red else red
+    winner_ids = {s.id for s in winners}
+
+    for t in _threshold_candidates(stones):
+        # 负方：无人被迫 < t，且至少一枚可承接 == t
+        if any(s.upper < t for s in losers):
+            continue
+        if not any(s.lower <= t <= s.upper for s in losers):
+            continue
+        can_beat = [s for s in winners if s.lower < t]
+        forced_beat = [s for s in winners if s.upper < t]
+        if len(can_beat) < need or len(forced_beat) > need:
+            continue
+        forced_ids = {s.id for s in forced_beat}
+        optional = [s for s in can_beat if s.id not in forced_ids]
+        extra = need - len(forced_ids)
+        for picked in combinations(optional, extra):
+            below = forced_ids | {s.id for s in picked}
+            # 防御性校验：角色集合必须与壶清单一致
+            assert below <= winner_ids and len(below) == need
+            yield ("WIN", {"t": t, "below": below,
+                           "winners": winners, "losers": losers})
+
+
+def _disputed_distance(
+    disputed: Stone, kind: str, spec: dict
+) -> Optional[int]:
+    """为争议壶选一个满足完整结构角色的具体整数距离。"""
+    if kind == "SINGLE":
+        return disputed.lower
+    if kind == "TIE":
+        t = spec["t"]
+        if disputed.upper < t:
+            return None
+        return max(disputed.lower, t)
+    t = spec["t"]
+    if disputed.id in spec["below"]:
+        if disputed.lower >= t:
+            return None
+        return disputed.lower
+    if disputed.upper < t:
+        return None
+    return max(disputed.lower, t)
+
+
+def _restrict(stone: Stone, lo: int, hi: int) -> Optional[Stone]:
+    """把壶区间与 [lo, hi] 相交，空集返回 None。"""
+    new_lo = max(stone.lower, lo)
+    new_hi = min(stone.upper, hi)
+    if new_lo > new_hi:
+        return None
+    return Stone(stone.id, stone.color, new_lo, new_hi)
+
+
+def _feasible_with_anchor(
+    stones: list[Stone],
+    target: tuple[int, int],
+    t: int,
+    require_eq_colors: set[str],
+    forbid_eq_colors: set[str],
+) -> Optional[dict[str, int]]:
+    """在收窄后的区间上判定 target 可达，并附加 t 处的等距锚点约束。
+
+    - require_eq_colors 中的队色必须至少有一枚壶恰取 t；
+    - forbid_eq_colors 中的队色所有壶都必须严格避开 t（取 >t）。
+    锚点只在 t 这一个整数上做区间成员判断，可行性本身仍走端点级阈值
+    枚举，计算量与区间跨度无关。
+    """
+    red = [s for s in stones if s.color == RED]
+    yellow = [s for s in stones if s.color == YELLOW]
+
+    if target == (0, 0):
+        if not stones:
+            return {}
+        if not red or not yellow:
+            return None
+        if RED in require_eq_colors and not any(
+            s.lower <= t <= s.upper for s in red
+        ):
+            return None
+        if YELLOW in require_eq_colors and not any(
+            s.lower <= t <= s.upper for s in yellow
+        ):
+            return None
+        if RED in forbid_eq_colors:
+            red = [r for r in (_restrict(s, t + 1, s.upper) for s in red) if r]
+            if len(red) != sum(1 for s in stones if s.color == RED):
+                return None
+        if YELLOW in forbid_eq_colors:
+            yellow = [
+                r for r in (_restrict(s, t + 1, s.upper) for s in yellow) if r
+            ]
+            if len(yellow) != sum(1 for s in stones if s.color == YELLOW):
+                return None
+        found = find_feasible(red + yellow, (0, 0))
+        return found.distances if found is not None else None
+
+    scoring_is_red = target[0] > 0
+    need = target[0] if scoring_is_red else target[1]
+    winner_color = RED if scoring_is_red else YELLOW
+    loser_color = YELLOW if scoring_is_red else RED
+    winners = [s for s in stones if s.color == winner_color]
+    losers = [s for s in stones if s.color == loser_color]
+
+    if not losers:
+        # 剩余只有胜方一队：规则要求数全部壶，锚点只可能把取值推到 >t
+        if need != len(winners):
+            return None
+        if winner_color in forbid_eq_colors:
+            adjusted = [_restrict(s, t + 1, s.upper) for s in winners]
+            if any(s is None for s in adjusted):
+                return None
+            winners = [s for s in adjusted if s is not None]
+        return {s.id: s.lower for s in winners}
+
+    if loser_color in forbid_eq_colors:
+        adjusted_losers = [_restrict(s, t + 1, s.upper) for s in losers]
+        if any(s is None for s in adjusted_losers):
+            return None
+        losers = [s for s in adjusted_losers if s is not None]
+        found = find_feasible(winners + losers, target)
+        return found.distances if found is not None else None
+
+    if loser_color in require_eq_colors:
+        # 负方必须有一枚恰为 t：直接在阈值 t 上做取胜构造并核对承接壶
+        assignment = _winning_assignment(
+            winners + losers, winners, losers, need, t
+        )
+        if assignment is None:
+            return None
+        if not any(
+            s.lower <= t <= s.upper and assignment[s.id] == t for s in losers
+        ):
+            return None
+        return assignment
+
+    found = find_feasible(winners + losers, target)
+    return found.distances if found is not None else None
+
+
+def enumerate_removal_outcomes(
+    stones: list[Stone],
+    disputed_id: str,
+    original: tuple[int, int],
+) -> list[tuple[tuple[int, int], Assignment]]:
+    """拿掉争议壶后枚举所有可能比分（去重），各附一组完整见证距离。
+
+    语义（修复后）：
+    - 只遍历**能重现原比分 original 的完整整数毫米测距**（含争议壶）；
+    - 每组测距里仅删除争议壶，其余壶距离原样保留；
+    - 收集删除后比分的全部取值；见证距离包含全部壶（含争议壶），
+      删去争议壶即可复算所列比分，保留全部壶即可复算原比分。
+
+    复杂度只依赖壶数 n（<=8）：完整赋值的结构只有 TIE/WIN（单队时仅一种），
+    结构数为 O(2^n)；每个结构把剩余壶按角色收窄到端点级区间，再对 O(n) 个
+    候选比分各做一次端点级可行性判定。阈值只枚举区间端点及端点 +1，
+    **计算量不随区间跨度增长**。
+    """
+    disputed = next((s for s in stones if s.id == disputed_id), None)
+    if disputed is None:
+        raise ValueError(f"争议壶 {disputed_id} 不在壶清单中")
+
+    remaining_stones = [s for s in stones if s.id != disputed_id]
+    red_n = sum(1 for s in remaining_stones if s.color == RED)
+    yel_n = sum(1 for s in remaining_stones if s.color == YELLOW)
+    candidates = [(0, 0)]
+    candidates.extend((k, 0) for k in range(1, red_n + 1))
+    candidates.extend((0, k) for k in range(1, yel_n + 1))
 
     outcomes: dict[tuple[int, int], Assignment] = {}
-    for cand in candidates:
-        found = find_feasible(remaining, cand)
-        if found is not None:
-            outcomes[cand] = found
+
+    def _record(kept: dict[str, int], d_disputed: int) -> None:
+        full = dict(kept)
+        full[disputed_id] = d_disputed
+        # 健全性：完整测距落在各壶闭区间内，且确实重现原分
+        for s in stones:
+            assert s.lower <= full[s.id] <= s.upper
+        assert score_of(stones, full) == original
+        score_after = score_of(remaining_stones, kept)
+        outcomes.setdefault(score_after, Assignment(dict(full)))
+
+    for kind, spec in _full_structures(stones, original):
+        d_disputed = _disputed_distance(disputed, kind, spec)
+        if d_disputed is None:
+            continue
+
+        if kind == "SINGLE":
+            # 只有一队有壶：所有完整赋值结构相同，移除后比分唯一
+            kept = {s.id: s.lower for s in remaining_stones}
+            _record(kept, d_disputed)
+            continue
+
+        t = spec["t"]
+        if kind == "TIE":
+            # 角色：剩余壶全部 >=t
+            restricted = [_restrict(s, t, s.upper) for s in remaining_stones]
+            if any(s is None for s in restricted):
+                continue
+            restricted = [s for s in restricted if s is not None]
+            red_restricted = [s for s in restricted if s.color == RED]
+            yel_restricted = [s for s in restricted if s.color == YELLOW]
+            disputed_covers = disputed.lower <= t <= disputed.upper
+
+            # 显式枚举 t 的承接壶：每队各一枚（可由争议壶承接）。
+            # 承接者之外的同队剩余壶必须避开 t，避免锚点被“顶替”。
+            red_anchor_choices = [None] if disputed_covers and disputed.color == RED else []
+            red_anchor_choices += [s.id for s in red_restricted
+                                   if s.lower <= t <= s.upper]
+            yel_anchor_choices = [None] if disputed_covers and disputed.color == YELLOW else []
+            yel_anchor_choices += [s.id for s in yel_restricted
+                                   if s.lower <= t <= s.upper]
+            if not red_anchor_choices or not yel_anchor_choices:
+                continue
+
+            for red_anchor in red_anchor_choices:
+                for yel_anchor in yel_anchor_choices:
+                    forbid = set()
+                    if red_anchor is None:
+                        # 红队锚点是争议壶：红队剩余壶一律避开 t
+                        forbid.add(RED)
+                    if yel_anchor is None:
+                        forbid.add(YELLOW)
+                    anchored = []
+                    for s in restricted:
+                        if s.id in (red_anchor, yel_anchor):
+                            anchored.append(Stone(s.id, s.color, t, t))
+                        elif s.color in forbid:
+                            r = _restrict(s, t + 1, s.upper)
+                            if r is None:
+                                break
+                            anchored.append(r)
+                        else:
+                            anchored.append(s)
+                    else:
+                        for cand in candidates:
+                            if cand in outcomes:
+                                continue
+                            kept = _feasible_with_anchor(
+                                anchored, cand, t, set(), set()
+                            )
+                            if kept is not None:
+                                _record(kept, d_disputed)
+            continue
+
+        # WIN 结构：below 中的胜方壶取 <t，其余壶取 >=t
+        below = spec["below"]
+        loser_color = spec["losers"][0].color
+        restricted = []
+        role_ok = True
+        for s in remaining_stones:
+            if s.id in below:
+                r = _restrict(s, s.lower, t - 1)
+            else:
+                r = _restrict(s, t, s.upper)
+            if r is None:
+                role_ok = False
+                break
+            restricted.append(r)
+        if not role_ok:
+            continue
+
+        disputed_is_loser_anchor = (
+            disputed_id not in below
+            and disputed.color == loser_color
+            and disputed.lower <= t <= disputed.upper
+        )
+        require = set()
+        forbid = set()
+        if disputed_is_loser_anchor:
+            # 争议壶承接 t：删除后剩余负方是否再取 t 都不破坏原结构，
+            # 故既不要求也不禁止，让可行性判定自由枚举删除后的比分空间
+            pass
+        elif any(s.color == loser_color for s in restricted):
+            # 负方承接壶仍在剩余壶中：必须有一枚剩余负方壶恰取 t
+            require.add(loser_color)
+        for cand in candidates:
+            if cand in outcomes:
+                continue
+            kept = _feasible_with_anchor(
+                restricted, cand, t, require, forbid
+            )
+            if kept is not None:
+                _record(kept, d_disputed)
+
     return sorted(outcomes.items())

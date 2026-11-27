@@ -30,14 +30,22 @@ def brute_feasible(stones, target):
     return None
 
 
-def brute_removal(stones, disputed):
+def brute_removal(stones, disputed, original):
+    """按修复后语义穷举移除后比分：
+
+    只遍历能重现原比分 original 的完整赋值（含争议壶），删除争议壶、
+    其余壶距离照用，收集删除后比分；每个比分附一组完整见证距离。
+    """
     remaining = [s for s in stones if s.id != disputed]
     outcomes = {}
-    ranges = [range(s.lower, s.upper + 1) for s in remaining]
+    ranges = [range(s.lower, s.upper + 1) for s in stones]
     for combo in itertools.product(*ranges):
-        distances = {s.id: v for s, v in zip(remaining, combo)}
-        sc = score_of(remaining, distances)
-        outcomes.setdefault(sc, distances)
+        full = {s.id: v for s, v in zip(stones, combo)}
+        if score_of(stones, full) != original:
+            continue
+        kept = {s.id: full[s.id] for s in remaining}
+        sc = score_of(remaining, kept)
+        outcomes.setdefault(sc, full)
     return outcomes
 
 
@@ -81,22 +89,33 @@ def main():
 
         if stones:
             disputed = rng.choice(stones).id
-            got_outcomes = dict(enumerate_removal_outcomes(stones, disputed))
-            want_outcomes = brute_removal(stones, disputed)
-            if set(got_outcomes) != set(want_outcomes):
-                failures += 1
-                print(
-                    f"[REMOVAL MISMATCH] stones={stones} disputed={disputed} "
-                    f"engine={sorted(got_outcomes)} brute={sorted(want_outcomes)}"
+            # 原分只取当前区间下确实可重现的比分，否则移除复核无定义域
+            feasible_targets = [
+                t for t in all_targets if brute_feasible(stones, t) is not None
+            ]
+            for original in feasible_targets:
+                got_outcomes = dict(
+                    enumerate_removal_outcomes(stones, disputed, original)
                 )
-                continue
-            for sc, assignment in got_outcomes.items():
+                want_outcomes = brute_removal(stones, disputed, original)
+                if set(got_outcomes) != set(want_outcomes):
+                    failures += 1
+                    print(
+                        f"[REMOVAL MISMATCH] stones={stones} disputed={disputed} "
+                        f"original={original} engine={sorted(got_outcomes)} "
+                        f"brute={sorted(want_outcomes)}"
+                    )
+                    continue
                 remaining = [s for s in stones if s.id != disputed]
-                assert all(
-                    s.lower <= assignment.distances[s.id] <= s.upper
-                    for s in remaining
-                )
-                assert score_of(remaining, assignment.distances) == sc
+                for sc, assignment in got_outcomes.items():
+                    d = assignment.distances
+                    # 见证含全部壶且落在各自闭区间内
+                    assert all(s.lower <= d[s.id] <= s.upper for s in stones)
+                    # 保留全部壶必须复算原分
+                    assert score_of(stones, d) == original
+                    # 仅删争议壶、其余距离照用，必须复算所列新分
+                    kept = {s.id: d[s.id] for s in remaining}
+                    assert score_of(remaining, kept) == sc
 
     # 定向边界用例：等距、无壶、单队、区间交恰为一点
     fixed = [

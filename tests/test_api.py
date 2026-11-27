@@ -2,6 +2,24 @@
 
 from __future__ import annotations
 
+from app.database import ReviewRecord, SessionLocal
+from app.scoring import Stone, score_of
+
+
+def _overlap_payload():
+    # 重叠区间用例：r1[1,5] 红、r2[7,9] 红、y1[4,6] 黄，原分 1:0。
+    # r1 与 y1 在 4/5 处重叠：旧引擎在剩余壶上自由赋值，会把 r1=y1 的
+    # 等距（完整局其实是 0:0）误算成移除 r2 后的可能比分。
+    return {
+        "original_red": 1,
+        "original_yellow": 0,
+        "stones": [
+            {"stone_no": "r1", "color": "red", "lower_mm": 1, "upper_mm": 5},
+            {"stone_no": "r2", "color": "red", "lower_mm": 7, "upper_mm": 9},
+            {"stone_no": "y1", "color": "yellow", "lower_mm": 4, "upper_mm": 6},
+        ],
+    }
+
 
 def _end_payload():
     # 原分 1:0：r1 近、r2 远，黄队 y1 居中。
@@ -253,3 +271,185 @@ def test_unknown_end_and_stone_404(client):
         json={"disputed_stone_no": "ghost"},
     )
     assert r.status_code == 404
+
+
+def test_overlapping_intervals_irrelevant_stone_only_reports_original(client):
+    """回归：重叠区间下移除不影响原分的壶，不得报改分、不得拒绝确认。"""
+    end_id = client.post("/ends", json=_overlap_payload()).json()["id"]
+    r = client.post(
+        f"/ends/{end_id}/removal-reviews",
+        json={"disputed_stone_no": "r2"},
+    )
+    assert r.status_code == 201, r.text
+    concl = r.json()["conclusion"]
+    # 所有能重现 1:0 的完整测距里 r1 恒严格近于 y1，移除 r2 后只能仍是 1:0
+    assert concl["possible_scores_after_removal"] == [{"red": 1, "yellow": 0}]
+    assert concl["can_change_score"] is False
+    assert concl["change_witness"] is None
+    assert concl["all_equal_original"] is True
+    assert concl["confirmation_allowed"] is True
+
+    confirm = client.post(f"/removal-reviews/{r.json()['id']}/confirm")
+    assert confirm.status_code == 200, confirm.text
+    assert confirm.json()["status"] == "CONFIRMED"
+
+
+def test_change_witness_reproduces_both_original_and_new_score(client):
+    """改分见证必须是含争议壶的完整测距：全壶复算原分，删壶复算新分。"""
+    end_id = client.post("/ends", json=_overlap_payload()).json()["id"]
+    r = client.post(
+        f"/ends/{end_id}/removal-reviews",
+        json={"disputed_stone_no": "r1"},
+    )
+    concl = r.json()["conclusion"]
+    assert concl["can_change_score"] is True
+    witness = concl["change_witness"]
+    assert witness["score"] == {"red": 0, "yellow": 1}
+    distances = witness["witness_distances_mm"]
+    # 见证包含争议壶 r1，且每枚壶距离都落在各自闭区间内
+    assert set(distances) == {"r1", "r2", "y1"}
+    stones = _overlap_payload()["stones"]
+    for s in stones:
+        assert s["lower_mm"] <= distances[s["stone_no"]] <= s["upper_mm"]
+
+    stone_objs = [
+        Stone(s["stone_no"], s["color"], s["lower_mm"], s["upper_mm"])
+        for s in stones
+    ]
+    # 保留全部壶：复算原分 1:0
+    assert score_of(stone_objs, distances) == (1, 0)
+    # 仅删争议壶、其余距离照用：复算所报新分 0:1
+    kept_objs = [s for s in stone_objs if s.id != "r1"]
+    kept = {k: v for k, v in distances.items() if k != "r1"}
+    assert score_of(kept_objs, kept) == (0, 1)
+    assert concl["confirmation_allowed"] is False
+
+
+def test_legacy_pending_same_version_snapshot_is_corrected_on_read(client):
+    """修复前入库、仍与现行测距同版的 PENDING 请求：查询即给修正结论。"""
+    end_id = client.post("/ends", json=_overlap_payload()).json()["id"]
+    review_id = client.post(
+        f"/ends/{end_id}/removal-reviews",
+        json={"disputed_stone_no": "r2"},
+    ).json()["id"]
+
+    # 手工写入旧引擎风格的错误快照（含本不该出现的改分可能）
+    db = SessionLocal()
+    try:
+        review = db.get(ReviewRecord, review_id)
+        buggy = dict(review.conclusion)
+        buggy["possible_scores_after_removal"] = [
+            {"red": 0, "yellow": 0},
+            {"red": 0, "yellow": 1},
+            {"red": 1, "yellow": 0},
+        ]
+        buggy["can_change_score"] = True
+        buggy["all_equal_original"] = False
+        buggy["confirmation_allowed"] = False
+        review.conclusion = buggy
+        db.commit()
+    finally:
+        db.close()
+
+    # GET 必须返回修正后的结论，并把修正结论持久化回该 PENDING 请求
+    body = client.get(f"/removal-reviews/{review_id}").json()
+    assert body["status"] == "PENDING"
+    assert body["latest_conclusion"] is None  # 同版本不附带 latest
+    fixed = body["conclusion"]
+    assert fixed["possible_scores_after_removal"] == [{"red": 1, "yellow": 0}]
+    assert fixed["can_change_score"] is False
+    assert fixed["confirmation_allowed"] is True
+
+    db = SessionLocal()
+    try:
+        stored = db.get(ReviewRecord, review_id).conclusion
+        assert stored["possible_scores_after_removal"] == [
+            {"red": 1, "yellow": 0}
+        ]
+        assert stored["confirmation_allowed"] is True
+    finally:
+        db.close()
+
+    # 确认同样使用修正结论，予以放行
+    confirm = client.post(f"/removal-reviews/{review_id}/confirm")
+    assert confirm.status_code == 200, confirm.text
+    assert confirm.json()["status"] == "CONFIRMED"
+
+
+def test_legacy_stale_request_keeps_snapshot_but_latest_conclusion_corrected(
+    client,
+):
+    """过期请求仍不能确认；历史快照保留，查询所附现版结论用修正引擎。"""
+    end_id = client.post("/ends", json=_overlap_payload()).json()["id"]
+    review_id = client.post(
+        f"/ends/{end_id}/removal-reviews",
+        json={"disputed_stone_no": "r2"},
+    ).json()["id"]
+
+    # 写入旧引擎错误快照后再升版本，使请求变为 STALE
+    db = SessionLocal()
+    try:
+        review = db.get(ReviewRecord, review_id)
+        buggy = dict(review.conclusion)
+        buggy["can_change_score"] = True
+        buggy["confirmation_allowed"] = False
+        review.conclusion = buggy
+        db.commit()
+    finally:
+        db.close()
+
+    r = client.patch(
+        f"/ends/{end_id}/measurements",
+        json={"stones": [
+            {"stone_no": "r2", "lower_mm": 7, "upper_mm": 10}
+        ]},
+    )
+    assert r.status_code == 200, r.text
+
+    # 过期请求确认仍被拒
+    assert client.post(
+        f"/removal-reviews/{review_id}/confirm"
+    ).status_code == 409
+
+    body = client.get(f"/removal-reviews/{review_id}").json()
+    assert body["status"] == "STALE"
+    # 历史快照原样保留
+    assert body["conclusion"]["can_change_score"] is True
+    # 现版结论已修正
+    latest = body["latest_conclusion"]
+    assert latest["measurement_version"] == 2
+    assert latest["possible_scores_after_removal"] == [
+        {"red": 1, "yellow": 0}
+    ]
+    assert latest["confirmation_allowed"] is True
+
+
+def test_closed_reviews_keep_historical_snapshot_and_state(client):
+    """已结案请求的状态与快照不被读取动作改写。"""
+    end_id = client.post("/ends", json=_overlap_payload()).json()["id"]
+    review_id = client.post(
+        f"/ends/{end_id}/removal-reviews",
+        json={"disputed_stone_no": "r1"},
+    ).json()["id"]
+    assert client.post(
+        f"/removal-reviews/{review_id}/confirm"
+    ).status_code == 409
+
+    db = SessionLocal()
+    try:
+        review = db.get(ReviewRecord, review_id)
+        assert review.status == "REJECTED"
+        snapshot_before = dict(review.conclusion)
+    finally:
+        db.close()
+
+    body = client.get(f"/removal-reviews/{review_id}").json()
+    assert body["status"] == "REJECTED"
+    db = SessionLocal()
+    try:
+        review = db.get(ReviewRecord, review_id)
+        assert review.status == "REJECTED"
+        assert review.conclusion == snapshot_before
+    finally:
+        db.close()
+
