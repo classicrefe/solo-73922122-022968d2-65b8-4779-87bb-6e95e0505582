@@ -1,0 +1,21 @@
+services:
+  curling-review:
+    build: .
+    image: curling-review:latest
+    container_name: curling-review
+    ports:
+      - "8000:8000"
+    environment:
+      CURLING_DATA_DIR: /data
+      CURLING_DATABASE_URL: sqlite:////data/curling.db
+    volumes:
+      - curling-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  curling-data:
